@@ -18,4 +18,5 @@ Shark Tabs does not send your tab data to any server. Sessions are stored using 
 4. Load unpacked → select the project folder
 
 ## License
-MIT
+
+MIT © 2025–present Steve Calla
