@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Tabs Test",
+  "version": "1.0",
+  "permissions": ["tabs"],
+  "background": {
+    "service_worker": "bg.js"
+  },
+  "action": {
+    "default_title": "Run Tabs Test"
+  }
+}

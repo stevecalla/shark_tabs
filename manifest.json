@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Tabs Test",
+  "version": "1.2",
+  "permissions": ["tabs", "storage"],
+  "background": {
+    "service_worker": "bg.js"
+  },
+  "action": {
+    "default_title": "Tab Sessions",
+    "default_popup": "popup.html"
+  }
+}

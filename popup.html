@@ -1,0 +1,153 @@
+<!doctype html>
+<html>
+
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      width: 380px;
+      padding: 10px;
+    }
+
+    input,
+    select {
+      width: 100%;
+      padding: 8px;
+      box-sizing: border-box;
+      margin: 6px 0 10px;
+    }
+
+    button {
+      width: 100%;
+      padding: 10px;
+      margin: 6px 0;
+      cursor: pointer;
+    }
+
+    .row {
+      display: flex;
+      gap: 8px;
+    }
+
+    .row button {
+      width: 50%;
+    }
+
+    .label {
+      font-size: 12px;
+      opacity: 0.9;
+      margin-top: 6px;
+    }
+
+    #status {
+      margin-top: 6px;
+      font-size: 12px;
+      opacity: 0.9;
+    }
+
+    /* Sync panel */
+    #sync_panel {
+      margin: 8px 0 10px;
+      padding: 8px;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+
+    #sync_hint {
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+
+    #sync_meta {
+      opacity: 0.9;
+      line-height: 1.4;
+    }
+
+    .mini_row {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .mini_row button {
+      width: 50%;
+      padding: 8px;
+    }
+
+    #url_list {
+      margin-top: 10px;
+      max-height: 180px;
+      overflow-y: auto;
+      border-top: 1px solid #ddd;
+      padding-top: 6px;
+      font-size: 12px;
+    }
+
+    .url_item {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      padding: 2px 0;
+    }
+
+    .divider {
+      margin: 12px 0;
+      border-top: 1px solid #ddd;
+    }
+
+    #footer {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid #ddd;
+      font-size: 12px;
+      text-align: center;
+    }
+
+    #footer a {
+      text-decoration: none;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="label"><b>Saved sessions</b></div>
+
+  <select id="session_select"></select>
+
+  <div class="label"><b>New / rename session</b> (type a name then Save)</div>
+  <input id="session_name" placeholder="e.g. XYZ, XYZ_2, wrestling_run" />
+
+  <div class="row">
+    <button id="save">Save current window</button>
+    <button id="restore">Restore</button>
+  </div>
+
+  <div class="row">
+    <button id="restore_new_window">Restore into new window</button>
+    <button id="delete_session">Delete selected</button>
+  </div>
+
+  <div id="status"></div>
+  <div id="url_list"></div>
+
+  <div class="divider"></div>
+
+  <div id="sync_panel">
+    <div id="sync_hint">Checking sync…</div>
+    <div id="sync_meta"></div>
+    <div class="mini_row">
+      <button id="fix_sync">Fix Sync</button>
+      <button id="refresh_sync">Refresh</button>
+    </div>
+  </div>
+
+  <div id="footer">
+    <a id="bmc_link" href="#">☕ Buy me a coffee</a>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+
+</html>
