@@ -131,6 +131,67 @@ async function add_to_session_index(name) {
   return await set_session_index(next);
 }
 
+// ✅ shared URL filter so matching + saving use the same exclusions
+function is_disallowed_url(u) {
+  if (typeof u !== "string" || !u.length) return true;
+
+  const s = u.trim();
+  if (!s) return true;
+
+  return (
+    s.startsWith("chrome://") ||
+    s.startsWith("chrome-extension://") ||
+    s.startsWith("chrome-error://") ||
+    s === "about:blank"
+  );
+}
+
+function filter_urls_for_matching(urls = []) {
+  return (Array.isArray(urls) ? urls : [])
+    .filter((u) => typeof u === "string" && u.length > 0)
+    .filter((u) => !is_disallowed_url(u));
+}
+
+/**
+ * ✅ MINIMAL FIX: normalize legacy payload shapes.
+ * Accepts:
+ *  - { saved_at, urls: [...] }  (current)
+ *  - { urls: [...] }           (older)
+ *  - { tabs: [...] }           (older)
+ *  - [...]                     (very old: array of urls)
+ */
+function normalize_payload(raw) {
+  if (!raw) return null;
+
+  // legacy: raw is an array of urls
+  if (Array.isArray(raw)) {
+    const urls = filter_urls_for_matching(raw);
+    return {
+      saved_at: null,
+      urls,
+      _normalized_from_legacy: true,
+    };
+  }
+
+  // object shapes
+  if (typeof raw === "object") {
+    const urls_candidate = Array.isArray(raw.urls)
+      ? raw.urls
+      : Array.isArray(raw.tabs)
+      ? raw.tabs
+      : null;
+
+    const urls = filter_urls_for_matching(urls_candidate || []);
+    return {
+      saved_at: typeof raw.saved_at === "string" ? raw.saved_at : null,
+      urls,
+      _normalized_from_legacy: !Array.isArray(raw.urls) || typeof raw.saved_at !== "string",
+    };
+  }
+
+  return null;
+}
+
 // ✅ ensure DEFAULT_SESSION_NAME is indexed if it exists in storage (migration)
 async function ensure_default_session_indexed_if_exists() {
   try {
@@ -138,10 +199,21 @@ async function ensure_default_session_indexed_if_exists() {
     if (idx.includes(DEFAULT_SESSION_NAME)) return;
 
     const data = await STORAGE.get(DEFAULT_SESSION_NAME);
-    const payload = data[DEFAULT_SESSION_NAME];
+    const raw = data[DEFAULT_SESSION_NAME];
+    const payload = normalize_payload(raw);
 
     if (payload?.urls?.length) {
       await add_to_session_index(DEFAULT_SESSION_NAME);
+
+      // optional: heal legacy shape so it matches your newer code expectations
+      if (payload._normalized_from_legacy) {
+        await STORAGE.set({
+          [DEFAULT_SESSION_NAME]: {
+            saved_at: payload.saved_at || new Date().toISOString(),
+            urls: payload.urls,
+          },
+        });
+      }
     }
   } catch {
     // ignore
@@ -191,37 +263,30 @@ async function populate_session_dropdown(select_name = null) {
 async function load_selected_payload() {
   const session_name = get_selected_session_name();
   const data = await STORAGE.get(session_name);
-  return data[session_name];
+  const raw = data[session_name];
+  const payload = normalize_payload(raw);
+
+  // optional: heal legacy shape so delete/render paths always see payload.urls
+  if (payload?.urls?.length && payload._normalized_from_legacy) {
+    await STORAGE.set({
+      [session_name]: {
+        saved_at: payload.saved_at || new Date().toISOString(),
+        urls: payload.urls,
+      },
+    });
+  }
+
+  return payload;
 }
 
 async function save_session_payload(session_name, payload) {
   await STORAGE.set({ [session_name]: payload });
 }
 
-// ✅ shared URL filter so matching + saving use the same exclusions
-function is_disallowed_url(u) {
-  if (typeof u !== "string" || !u.length) return true;
-
-  const s = u.trim();
-  if (!s) return true;
-
-  return (
-    s.startsWith("chrome://") ||
-    s.startsWith("chrome-extension://") ||
-    s.startsWith("chrome-error://") ||
-    s === "about:blank"
-  );
-}
-
-function filter_urls_for_matching(urls = []) {
-  return (Array.isArray(urls) ? urls : [])
-    .filter((u) => typeof u === "string" && u.length > 0)
-    .filter((u) => !is_disallowed_url(u));
-}
-
 async function delete_url_at_index(session_name, index) {
   const data = await STORAGE.get(session_name);
-  const payload = data[session_name];
+  const raw = data[session_name];
+  const payload = normalize_payload(raw);
 
   if (!payload?.urls?.length) return;
   if (index < 0 || index >= payload.urls.length) return;
@@ -229,7 +294,7 @@ async function delete_url_at_index(session_name, index) {
   payload.urls.splice(index, 1);
   payload.saved_at = new Date().toISOString();
 
-  await save_session_payload(session_name, payload);
+  await save_session_payload(session_name, { saved_at: payload.saved_at, urls: payload.urls });
 
   render_urls(payload.urls);
   set_status(`🗑️ Removed 1 URL from "${session_name}" (${payload.urls.length} remaining)`);
@@ -396,10 +461,8 @@ function set_intersection_size(a, b) {
 }
 
 // ✅ similarity score (0..1): superset-friendly
-// - recall: "how much of saved session is present in current window"
-// - jaccard: adds a penalty if current is wildly different
 function compute_similarity_score(saved_urls = [], current_urls = []) {
-  const saved = to_norm_set(saved_urls);   // filters disallowed from SAVED too
+  const saved = to_norm_set(saved_urls);
   const current = to_norm_set(current_urls);
 
   if (!saved.size || !current.size) return 0;
@@ -410,9 +473,7 @@ function compute_similarity_score(saved_urls = [], current_urls = []) {
   const union = saved.size + current.size - inter;
   const jaccard = union ? inter / union : 0;
 
-  // ✅ MINIMAL FIX: handle BOTH cases
-  // - current has extra tabs (saved ⊆ current)
-  // - current has fewer tabs (current ⊆ saved)
+  // handles both subset directions
   const recall_saved = inter / saved.size;
   const recall_current = inter / current.size;
   const recall = Math.max(recall_saved, recall_current);
@@ -436,7 +497,9 @@ async function find_best_matching_session_for_current_window() {
 
   for (const name of names) {
     const data = await STORAGE.get(name);
-    const payload = data[name];
+    const raw = data[name];
+    const payload = normalize_payload(raw);
+
     if (!payload?.urls?.length) continue;
 
     const score = compute_similarity_score(payload.urls, current_urls);
@@ -629,8 +692,7 @@ function init_progress_port() {
 
   await populate_session_dropdown(initial_select);
 
-  // ✅ MINIMAL FIX: make sure input reflects the init auto-selected session
-  // (populate_session_dropdown already sets it, but keeping this makes init explicit/reliable)
+  // keep input explicit/reliable (even though populate already sets it)
   set_session_name_input(get_selected_session_name());
 
   await set_last_selected_session_name(get_selected_session_name());
