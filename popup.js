@@ -5,6 +5,13 @@ const STORAGE = chrome.storage.sync;
 const SETTINGS_KEY = "__restore_settings__";
 const DEFAULT_SETTINGS = { batchSize: 8, delayMs: 200 };
 
+// ✅ remember the last dropdown selection (fallback if no window match)
+const LAST_SELECTED_SESSION_KEY = "__last_selected_session__";
+
+// ✅ fuzzy matching tuning
+const FUZZY_MATCH_MIN_SCORE = 0.30; // lowered slightly because score is now recall-heavy
+const FUZZY_MATCH_MAX_CANDIDATES = 50; // safety cap if you end up with tons of sessions
+
 let restore_toast_timer = null;
 
 // --- UI helpers ---
@@ -12,14 +19,29 @@ function set_status(msg) {
   document.getElementById("status").textContent = msg;
 }
 
+function set_session_name_input(value) {
+  const el = document.getElementById("session_name");
+  el.value = value || "";
+}
+
+function get_session_name_input() {
+  return document.getElementById("session_name").value.trim();
+}
+
 function get_typed_session_name() {
-  const v = document.getElementById("session_name").value.trim();
+  const v = get_session_name_input();
   return v || DEFAULT_SESSION_NAME;
 }
 
 function get_selected_session_name() {
   const sel = document.getElementById("session_select");
   return sel.value || DEFAULT_SESSION_NAME;
+}
+
+// Decide what key we save to (rename input wins if non-empty)
+function get_effective_save_name() {
+  const typed = get_session_name_input();
+  return typed || get_selected_session_name() || DEFAULT_SESSION_NAME;
 }
 
 function format_dt(iso) {
@@ -31,6 +53,8 @@ function format_dt(iso) {
 
 function show_toast(msg) {
   const el = document.getElementById("toast");
+  if (!el) return;
+
   el.textContent = msg;
   el.style.display = "block";
 
@@ -53,7 +77,6 @@ async function load_restore_settings() {
   const s = data[SETTINGS_KEY] || {};
   return {
     batchSize: clamp_int(s.batchSize ?? DEFAULT_SETTINGS.batchSize, 1, 25),
-    // delayMs: clamp_int(s.delayMs ?? DEFAULT_SETTINGS.delayMs, 0, 2000),
     delayMs: clamp_int(s.delayMs ?? DEFAULT_SETTINGS.delayMs, 0, 60000),
   };
 }
@@ -64,13 +87,14 @@ async function save_restore_settings(settings) {
 
 async function render_restore_settings() {
   const s = await load_restore_settings();
-  document.getElementById("batch_size").value = s.batchSize;
-  document.getElementById("delay_ms").value = s.delayMs;
+  const bs = document.getElementById("batch_size");
+  const dm = document.getElementById("delay_ms");
+  if (bs) bs.value = s.batchSize;
+  if (dm) dm.value = s.delayMs;
 }
 
 async function persist_settings_from_inputs() {
   const batchSize = clamp_int(document.getElementById("batch_size").value, 1, 25);
-  // const delayMs = clamp_int(document.getElementById("delay_ms").value, 0, 2000);
   const delayMs = clamp_int(document.getElementById("delay_ms").value, 0, 60000);
 
   const next = {
@@ -107,13 +131,44 @@ async function add_to_session_index(name) {
   return await set_session_index(next);
 }
 
+// ✅ ensure DEFAULT_SESSION_NAME is indexed if it exists in storage (migration)
+async function ensure_default_session_indexed_if_exists() {
+  try {
+    const idx = await get_session_index();
+    if (idx.includes(DEFAULT_SESSION_NAME)) return;
+
+    const data = await STORAGE.get(DEFAULT_SESSION_NAME);
+    const payload = data[DEFAULT_SESSION_NAME];
+
+    if (payload?.urls?.length) {
+      await add_to_session_index(DEFAULT_SESSION_NAME);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// ✅ persist/restore last selected session (fallback)
+async function get_last_selected_session_name() {
+  const data = await STORAGE.get(LAST_SELECTED_SESSION_KEY);
+  const v = data[LAST_SELECTED_SESSION_KEY];
+  return typeof v === "string" && v.trim().length ? v.trim() : null;
+}
+
+async function set_last_selected_session_name(name) {
+  if (!name) return;
+  await STORAGE.set({ [LAST_SELECTED_SESSION_KEY]: name });
+}
+
 async function populate_session_dropdown(select_name = null) {
   const sel = document.getElementById("session_select");
   const idx = await get_session_index();
 
   sel.innerHTML = "";
 
-  const names = idx.length ? idx : [DEFAULT_SESSION_NAME];
+  // ✅ always include default session in dropdown options even if it wasn't indexed yet
+  const names_base = idx.length ? idx : [];
+  const names = [DEFAULT_SESSION_NAME, ...names_base.filter((n) => n !== DEFAULT_SESSION_NAME)];
 
   for (const name of names) {
     const opt = document.createElement("option");
@@ -122,11 +177,15 @@ async function populate_session_dropdown(select_name = null) {
     sel.appendChild(opt);
   }
 
+  // select desired name if present
   if (select_name && names.includes(select_name)) {
     sel.value = select_name;
   } else if (!sel.value) {
     sel.value = names[0];
   }
+
+  // ✅ keep input in sync with dropdown selection
+  set_session_name_input(sel.value);
 }
 
 async function load_selected_payload() {
@@ -137,6 +196,27 @@ async function load_selected_payload() {
 
 async function save_session_payload(session_name, payload) {
   await STORAGE.set({ [session_name]: payload });
+}
+
+// ✅ shared URL filter so matching + saving use the same exclusions
+function is_disallowed_url(u) {
+  if (typeof u !== "string" || !u.length) return true;
+
+  const s = u.trim();
+  if (!s) return true;
+
+  return (
+    s.startsWith("chrome://") ||
+    s.startsWith("chrome-extension://") ||
+    s.startsWith("chrome-error://") ||
+    s === "about:blank"
+  );
+}
+
+function filter_urls_for_matching(urls = []) {
+  return (Array.isArray(urls) ? urls : [])
+    .filter((u) => typeof u === "string" && u.length > 0)
+    .filter((u) => !is_disallowed_url(u));
 }
 
 async function delete_url_at_index(session_name, index) {
@@ -241,9 +321,10 @@ function set_sync_ui({ enabled, bytes_in_use, error }) {
   hint.textContent = "🟢 Sync enabled — sessions will sync across devices on this Google account";
   hint.style.color = "#0a7f2e";
 
-  const pct = (typeof bytes_in_use === "number")
-    ? Math.min(100, Math.round((bytes_in_use / SYNC_QUOTA_BYTES_ESTIMATE) * 100))
-    : null;
+  const pct =
+    typeof bytes_in_use === "number"
+      ? Math.min(100, Math.round((bytes_in_use / SYNC_QUOTA_BYTES_ESTIMATE) * 100))
+      : null;
 
   meta.innerHTML =
     `Last checked: ${checked_at}<br>` +
@@ -274,15 +355,115 @@ function try_open_sync_settings() {
   });
 }
 
+// ✅ Get current window's URLs using the same filtering rules as save_session()
+async function get_current_window_urls() {
+  const tabs = await chrome.tabs.query({ currentWindow: true });
+  const urls = tabs.map((t) => t.url);
+  return filter_urls_for_matching(urls);
+}
+
+// ✅ normalize URLs slightly so matching is more forgiving
+function normalize_url(u) {
+  if (!u || typeof u !== "string") return null;
+  const s = u.trim();
+  if (!s) return null;
+
+  // strip hash fragment + trailing slash
+  let out = s;
+  const hash_idx = out.indexOf("#");
+  if (hash_idx >= 0) out = out.slice(0, hash_idx);
+  if (out.endsWith("/")) out = out.slice(0, -1);
+
+  return out;
+}
+
+function to_norm_set(urls = []) {
+  const set = new Set();
+  for (const u of filter_urls_for_matching(urls)) {
+    const nu = normalize_url(u);
+    if (nu) set.add(nu);
+  }
+  return set;
+}
+
+function set_intersection_size(a, b) {
+  let n = 0;
+  const [small, big] = a.size <= b.size ? [a, b] : [b, a];
+  for (const v of small) {
+    if (big.has(v)) n++;
+  }
+  return n;
+}
+
+// ✅ similarity score (0..1): superset-friendly
+// - recall: "how much of saved session is present in current window"
+// - jaccard: adds a penalty if current is wildly different
+function compute_similarity_score(saved_urls = [], current_urls = []) {
+  const saved = to_norm_set(saved_urls);   // filters disallowed from SAVED too
+  const current = to_norm_set(current_urls);
+
+  if (!saved.size || !current.size) return 0;
+
+  const inter = set_intersection_size(saved, current);
+  if (!inter) return 0;
+
+  const union = saved.size + current.size - inter;
+  const jaccard = union ? inter / union : 0;
+
+  // ✅ MINIMAL FIX: handle BOTH cases
+  // - current has extra tabs (saved ⊆ current)
+  // - current has fewer tabs (current ⊆ saved)
+  const recall_saved = inter / saved.size;
+  const recall_current = inter / current.size;
+  const recall = Math.max(recall_saved, recall_current);
+
+  return 0.70 * recall + 0.30 * jaccard;
+}
+
+// ✅ find best fuzzy match for current window
+async function find_best_matching_session_for_current_window() {
+  const current_urls = await get_current_window_urls();
+  if (!current_urls.length) return { name: null, score: 0 };
+
+  const idx = await get_session_index();
+
+  // ✅ always include last_session as a candidate even if it isn't indexed yet
+  const names_all = [DEFAULT_SESSION_NAME, ...idx.filter((n) => n !== DEFAULT_SESSION_NAME)];
+  const names = names_all.slice(0, FUZZY_MATCH_MAX_CANDIDATES);
+
+  let best_name = null;
+  let best_score = 0;
+
+  for (const name of names) {
+    const data = await STORAGE.get(name);
+    const payload = data[name];
+    if (!payload?.urls?.length) continue;
+
+    const score = compute_similarity_score(payload.urls, current_urls);
+
+    if (score > best_score) {
+      best_score = score;
+      best_name = name;
+    }
+  }
+
+  if (!best_name || best_score < FUZZY_MATCH_MIN_SCORE) {
+    return { name: null, score: best_score };
+  }
+
+  return { name: best_name, score: best_score };
+}
+
 // --- main actions ---
 async function save_session() {
-  const session_name = get_typed_session_name();
+  const session_name = get_effective_save_name();
+
   const tabs = await chrome.tabs.query({ currentWindow: true });
 
   const urls = tabs
     .map((t) => t.url)
     .filter((u) => typeof u === "string" && u.length > 0)
-    .filter((u) => !u.startsWith("chrome://") && !u.startsWith("chrome-extension://"));
+    .filter((u) => !is_disallowed_url(u));
 
   const payload = {
     saved_at: new Date().toISOString(),
@@ -291,9 +472,13 @@ async function save_session() {
 
   await STORAGE.set({ [session_name]: payload });
   await add_to_session_index(session_name);
-  await populate_session_dropdown(session_name);
 
+  await populate_session_dropdown(session_name);
   document.getElementById("session_select").value = session_name;
+  set_session_name_input(session_name);
+
+  await set_last_selected_session_name(session_name);
+
   render_urls(urls);
   set_status(`✅ Saved ${urls.length} tabs to "${session_name}" — ${format_dt(payload.saved_at)}`);
 
@@ -303,7 +488,6 @@ async function save_session() {
 async function restore_session({ new_window = false } = {}) {
   const session_name = get_selected_session_name();
 
-  // ensure latest settings are persisted before restore
   const settings = await persist_settings_from_inputs();
 
   const resp = await chrome.runtime.sendMessage({
@@ -341,6 +525,11 @@ async function delete_selected_session() {
   await populate_session_dropdown();
   await load_and_render_selected_session();
 
+  const last = await get_last_selected_session_name();
+  if (last === session_name) {
+    await STORAGE.remove(LAST_SELECTED_SESSION_KEY);
+  }
+
   set_status(`🗑️ Deleted session "${session_name}"`);
   await render_sync_panel();
 }
@@ -358,8 +547,10 @@ document.getElementById("restore_new_window").addEventListener("click", () =>
   restore_session({ new_window: true }).catch((err) => set_status(`❌ Restore failed: ${err.message}`))
 );
 
-document.getElementById("session_select").addEventListener("change", () => {
-  load_and_render_selected_session().catch((err) => set_status(`❌ Load failed: ${err.message}`));
+document.getElementById("session_select").addEventListener("change", async () => {
+  set_session_name_input(get_selected_session_name());
+  await set_last_selected_session_name(get_selected_session_name());
+  await load_and_render_selected_session();
 });
 
 document.getElementById("delete_session").addEventListener("click", () =>
@@ -383,6 +574,17 @@ document.getElementById("refresh_sync").addEventListener("click", () =>
 document.getElementById("bmc_link").addEventListener("click", async (e) => {
   e.preventDefault();
   await chrome.tabs.create({ url: "https://buymeacoffee.com/stevecalla" });
+});
+
+// If the typed name matches an existing session, auto-select it in dropdown
+document.getElementById("session_name").addEventListener("input", async () => {
+  const typed = get_session_name_input();
+  if (!typed) return;
+
+  const idx = await get_session_index();
+  if (idx.includes(typed) || typed === DEFAULT_SESSION_NAME) {
+    document.getElementById("session_select").value = typed;
+  }
 });
 
 // ---- Progress toast via Port (reliable while popup is open) ----
@@ -413,11 +615,28 @@ function init_progress_port() {
 }
 
 // Init
-document.getElementById("session_name").value = "";
 (async () => {
   init_progress_port();
   await render_restore_settings();
   await render_sync_panel();
-  await populate_session_dropdown();
+
+  await ensure_default_session_indexed_if_exists();
+
+  const best = await find_best_matching_session_for_current_window();
+  const last_selected = await get_last_selected_session_name();
+
+  const initial_select = best?.name || (last_selected ? last_selected : null) || DEFAULT_SESSION_NAME;
+
+  await populate_session_dropdown(initial_select);
+
+  // ✅ MINIMAL FIX: make sure input reflects the init auto-selected session
+  // (populate_session_dropdown already sets it, but keeping this makes init explicit/reliable)
+  set_session_name_input(get_selected_session_name());
+
+  await set_last_selected_session_name(get_selected_session_name());
   await load_and_render_selected_session();
+
+  if (best?.name) {
+    set_status(`🦈 Auto-selected "${best.name}" (closest match: ${Math.round(best.score * 100)}%)`);
+  }
 })();
