@@ -165,14 +165,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         let opened = 0;
 
         if (new_window) {
-          const win = await chrome.windows.create({});
-          opened = await restore_tabs_throttled({
-            urls,
+          const safe_urls = (urls || []).filter(is_openable_url);
+
+          if (!safe_urls.length) {
+            sendResponse({ ok: false, error: `No openable URLs in "${session_name}"` });
+            return;
+          }
+
+          // Create the new window with the FIRST url (avoids empty/newtab)
+          const win = await chrome.windows.create({ url: safe_urls[0], focused: true });
+
+          // Open the rest throttled
+          const rest_opened = await restore_tabs_throttled({
+            urls: safe_urls.slice(1),
             windowId: win.id,
             batchSize,
             delayMs,
-            activateFirst: true,
+            activateFirst: false, // first tab already active
           });
+
+          opened = 1 + rest_opened; // ✅ include the first tab
         } else {
           opened = await restore_tabs_throttled({
             urls,
@@ -196,7 +208,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // if something explodes mid-restore, clear badge so it doesn't get stuck
       try {
         await clear_badge();
-      } catch {}
+      } catch { }
     }
   })();
 
