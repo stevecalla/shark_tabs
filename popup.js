@@ -1,32 +1,15 @@
 const DEFAULT_SESSION_NAME = "last_session";
 const SESSION_INDEX_KEY = "__session_index__"; // internal key to list sessions
-const STORAGE = chrome.storage.sync; // change to .local if you want local-only
+const STORAGE = chrome.storage.sync;
 
-// Chrome storage.sync quota is ~100KB total for many builds.
-// (Exact limits can vary, but 102,400 bytes is the common baseline.)
-const SYNC_QUOTA_BYTES_ESTIMATE = 102400;
+const SETTINGS_KEY = "__restore_settings__";
+const DEFAULT_SETTINGS = { batchSize: 8, delayMs: 200 };
+
+let restore_toast_timer = null;
 
 // --- UI helpers ---
 function set_status(msg) {
   document.getElementById("status").textContent = msg;
-}
-
-function render_urls(urls = []) {
-  const container = document.getElementById("url_list");
-  container.innerHTML = "";
-
-  if (!urls.length) {
-    container.innerHTML = "<i>No URLs saved</i>";
-    return;
-  }
-
-  urls.forEach((url, i) => {
-    const div = document.createElement("div");
-    div.className = "url_item";
-    div.title = url;
-    div.textContent = `${i + 1}. ${url}`;
-    container.appendChild(div);
-  });
 }
 
 function get_typed_session_name() {
@@ -46,6 +29,59 @@ function format_dt(iso) {
   return d.toLocaleString();
 }
 
+function show_toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+
+  // auto-hide after idle
+  if (restore_toast_timer) clearTimeout(restore_toast_timer);
+  restore_toast_timer = setTimeout(() => {
+    el.style.display = "none";
+  }, 4000);
+}
+
+// --- restore settings ---
+function clamp_int(v, min, max) {
+  const n = Number.parseInt(String(v), 10);
+  if (Number.isNaN(n)) return null;
+  return Math.max(min, Math.min(max, n));
+}
+
+async function load_restore_settings() {
+  const data = await STORAGE.get(SETTINGS_KEY);
+  const s = data[SETTINGS_KEY] || {};
+  return {
+    batchSize: clamp_int(s.batchSize ?? DEFAULT_SETTINGS.batchSize, 1, 25),
+    // delayMs: clamp_int(s.delayMs ?? DEFAULT_SETTINGS.delayMs, 0, 2000),
+    delayMs: clamp_int(s.delayMs ?? DEFAULT_SETTINGS.delayMs, 0, 60000),
+  };
+}
+
+async function save_restore_settings(settings) {
+  await STORAGE.set({ [SETTINGS_KEY]: settings });
+}
+
+async function render_restore_settings() {
+  const s = await load_restore_settings();
+  document.getElementById("batch_size").value = s.batchSize;
+  document.getElementById("delay_ms").value = s.delayMs;
+}
+
+async function persist_settings_from_inputs() {
+  const batchSize = clamp_int(document.getElementById("batch_size").value, 1, 25);
+  // const delayMs = clamp_int(document.getElementById("delay_ms").value, 0, 2000);
+  const delayMs = clamp_int(document.getElementById("delay_ms").value, 0, 60000);
+
+  const next = {
+    batchSize: batchSize ?? DEFAULT_SETTINGS.batchSize,
+    delayMs: delayMs ?? DEFAULT_SETTINGS.delayMs,
+  };
+
+  await save_restore_settings(next);
+  return next;
+}
+
 // --- session index helpers ---
 async function get_session_index() {
   const data = await STORAGE.get(SESSION_INDEX_KEY);
@@ -54,7 +90,6 @@ async function get_session_index() {
 }
 
 async function set_session_index(names) {
-  // de-dupe while preserving order
   const seen = new Set();
   const deduped = [];
   for (const n of names) {
@@ -68,7 +103,6 @@ async function set_session_index(names) {
 
 async function add_to_session_index(name) {
   const idx = await get_session_index();
-  // Put newest first
   const next = [name, ...idx.filter((n) => n !== name)];
   return await set_session_index(next);
 }
@@ -101,6 +135,66 @@ async function load_selected_payload() {
   return data[session_name];
 }
 
+async function save_session_payload(session_name, payload) {
+  await STORAGE.set({ [session_name]: payload });
+}
+
+async function delete_url_at_index(session_name, index) {
+  const data = await STORAGE.get(session_name);
+  const payload = data[session_name];
+
+  if (!payload?.urls?.length) return;
+  if (index < 0 || index >= payload.urls.length) return;
+
+  payload.urls.splice(index, 1);
+  payload.saved_at = new Date().toISOString();
+
+  await save_session_payload(session_name, payload);
+
+  render_urls(payload.urls);
+  set_status(`🗑️ Removed 1 URL from "${session_name}" (${payload.urls.length} remaining)`);
+}
+
+// --- URL list (clickable + delete) ---
+function render_urls(urls = []) {
+  const container = document.getElementById("url_list");
+  container.innerHTML = "";
+
+  if (!urls.length) {
+    container.innerHTML = "<i>No URLs saved</i>";
+    return;
+  }
+
+  const session_name = get_selected_session_name();
+
+  urls.forEach((url, i) => {
+    const row = document.createElement("div");
+    row.className = "url_row";
+
+    const a = document.createElement("a");
+    a.className = "url_link";
+    a.href = "#";
+    a.title = url;
+    a.textContent = `${i + 1}. ${url}`;
+    a.addEventListener("click", async (e) => {
+      e.preventDefault();
+      await chrome.tabs.create({ url });
+    });
+
+    const btn = document.createElement("button");
+    btn.className = "url_del_btn";
+    btn.textContent = "Delete";
+    btn.title = "Remove this URL from the session";
+    btn.addEventListener("click", async () => {
+      await delete_url_at_index(session_name, i);
+    });
+
+    row.appendChild(a);
+    row.appendChild(btn);
+    container.appendChild(row);
+  });
+}
+
 async function load_and_render_selected_session() {
   const session_name = get_selected_session_name();
   const payload = await load_selected_payload();
@@ -114,9 +208,10 @@ async function load_and_render_selected_session() {
   }
 }
 
-// --- Sync UX (explicit) ---
+// --- Sync UX (explicit enabled/disabled) ---
+const SYNC_QUOTA_BYTES_ESTIMATE = 102400;
+
 async function check_sync_enabled_explicit() {
-  // Explicitly determine if sync is enabled by probing getBytesInUse.
   return await new Promise((resolve) => {
     chrome.storage.sync.getBytesInUse(null, (bytes) => {
       if (chrome.runtime.lastError) {
@@ -131,19 +226,15 @@ async function check_sync_enabled_explicit() {
 function set_sync_ui({ enabled, bytes_in_use, error }) {
   const hint = document.getElementById("sync_hint");
   const meta = document.getElementById("sync_meta");
-
   const checked_at = new Date().toLocaleString();
 
   if (!enabled) {
     hint.textContent = "🔴 Sync disabled — sessions will NOT sync across devices";
     hint.style.color = "#b00020";
-
     meta.innerHTML =
       `Last checked: ${checked_at}<br>` +
-      `How to enable: Chrome profile → Settings → Sync → turn on Sync (and/or “Extensions”)<br>` +
-      `Tip: open <b>chrome://settings/syncSetup</b> manually.<br>` +
-      (error ? `<span style="opacity:0.9">Reason: ${error}</span>` : "");
-
+      `Enable at <b>chrome://settings/syncSetup</b><br>` +
+      (error ? `<span style="opacity:0.9">Reason: ${error}</span><br>` : "");
     return;
   }
 
@@ -165,7 +256,6 @@ async function render_sync_panel() {
   const res = await check_sync_enabled_explicit();
   set_sync_ui(res);
 
-  // Also show count of sessions (nice UX)
   try {
     const idx = await get_session_index();
     const meta = document.getElementById("sync_meta");
@@ -175,16 +265,11 @@ async function render_sync_panel() {
   }
 }
 
-async function try_open_sync_settings() {
-  // Extensions often cannot directly open chrome://settings URLs.
-  // We'll try, and if blocked, we show explicit instructions.
+function try_open_sync_settings() {
   const url = "chrome://settings/syncSetup";
-
   chrome.tabs.create({ url }, () => {
     if (chrome.runtime.lastError) {
-      set_status(
-        `⚠️ Chrome blocked opening settings automatically. Please open a new tab and paste: ${url}`
-      );
+      set_status(`⚠️ Chrome blocked opening settings automatically. Paste in a new tab: ${url}`);
     }
   });
 }
@@ -212,17 +297,21 @@ async function save_session() {
   render_urls(urls);
   set_status(`✅ Saved ${urls.length} tabs to "${session_name}" — ${format_dt(payload.saved_at)}`);
 
-  // Refresh sync panel (storage used may change)
   await render_sync_panel();
 }
 
 async function restore_session({ new_window = false } = {}) {
   const session_name = get_selected_session_name();
 
+  // ensure latest settings are persisted before restore
+  const settings = await persist_settings_from_inputs();
+
   const resp = await chrome.runtime.sendMessage({
     type: "restore_session",
     session_name,
     new_window,
+    batchSize: settings.batchSize,
+    delayMs: settings.delayMs,
   });
 
   if (!resp?.ok) {
@@ -230,7 +319,9 @@ async function restore_session({ new_window = false } = {}) {
     return;
   }
 
-  set_status(`✅ Restored ${resp.count} tabs from "${session_name}"`);
+  set_status(
+    `✅ Restored ${resp.count}/${resp.total} tabs from "${session_name}" (batch=${resp.batchSize}, delay=${resp.delayMs}ms)`
+  );
 }
 
 async function delete_selected_session() {
@@ -251,8 +342,6 @@ async function delete_selected_session() {
   await load_and_render_selected_session();
 
   set_status(`🗑️ Deleted session "${session_name}"`);
-
-  // Refresh sync panel (storage used may change)
   await render_sync_panel();
 }
 
@@ -277,9 +366,15 @@ document.getElementById("delete_session").addEventListener("click", () =>
   delete_selected_session().catch((err) => set_status(`❌ Delete failed: ${err.message}`))
 );
 
-document.getElementById("fix_sync").addEventListener("click", () =>
-  try_open_sync_settings()
+// Settings inputs: save as user changes them
+document.getElementById("batch_size").addEventListener("change", () =>
+  persist_settings_from_inputs().catch(() => {})
 );
+document.getElementById("delay_ms").addEventListener("change", () =>
+  persist_settings_from_inputs().catch(() => {})
+);
+
+document.getElementById("fix_sync").addEventListener("click", () => try_open_sync_settings());
 
 document.getElementById("refresh_sync").addEventListener("click", () =>
   render_sync_panel().catch((err) => set_status(`❌ Sync refresh failed: ${err.message}`))
@@ -290,9 +385,38 @@ document.getElementById("bmc_link").addEventListener("click", async (e) => {
   await chrome.tabs.create({ url: "https://buymeacoffee.com/stevecalla" });
 });
 
+// ---- Progress toast via Port (reliable while popup is open) ----
+let progress_port = null;
+
+function init_progress_port() {
+  try {
+    progress_port = chrome.runtime.connect({ name: "popup" });
+
+    progress_port.onMessage.addListener((msg) => {
+      if (!msg) return;
+
+      if (msg.type === "restore_progress") {
+        show_toast(`🦈 Restoring tabs: ${msg.opened} / ${msg.total}`);
+      }
+
+      if (msg.type === "restore_done") {
+        show_toast(`✅ Restore complete: ${msg.opened} / ${msg.total}`);
+      }
+    });
+
+    progress_port.onDisconnect.addListener(() => {
+      progress_port = null;
+    });
+  } catch (e) {
+    // ignore
+  }
+}
+
 // Init
 document.getElementById("session_name").value = "";
 (async () => {
+  init_progress_port();
+  await render_restore_settings();
   await render_sync_panel();
   await populate_session_dropdown();
   await load_and_render_selected_session();

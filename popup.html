@@ -46,6 +46,11 @@
       opacity: 0.9;
     }
 
+    .divider {
+      margin: 12px 0;
+      border-top: 1px solid #ddd;
+    }
+
     /* Sync panel */
     #sync_panel {
       margin: 8px 0 10px;
@@ -76,6 +81,7 @@
       padding: 8px;
     }
 
+    /* URL list rows (clickable + delete) */
     #url_list {
       margin-top: 10px;
       max-height: 180px;
@@ -85,16 +91,60 @@
       font-size: 12px;
     }
 
-    .url_item {
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      padding: 2px 0;
+    .url_row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      padding: 4px 0;
     }
 
-    .divider {
-      margin: 12px 0;
-      border-top: 1px solid #ddd;
+    .url_link {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: inherit;
+      text-decoration: underline;
+      cursor: pointer;
+    }
+
+    .url_del_btn {
+      width: auto;
+      padding: 4px 8px;
+      margin: 0;
+      font-size: 12px;
+      border: 1px solid #ddd;
+      border-radius: 6px;
+    }
+
+    /* Restore settings */
+    #restore_settings {
+      margin: 8px 0 10px;
+      padding: 8px;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+
+    .settings_row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .settings_row>div {
+      flex: 1;
+    }
+
+    .settings_row label {
+      display: block;
+      font-size: 12px;
+      opacity: 0.9;
+      margin-bottom: 4px;
+    }
+
+    .settings_row input {
+      margin: 0;
     }
 
     #footer {
@@ -113,7 +163,6 @@
 
 <body>
   <div class="label"><b>Saved sessions</b></div>
-
   <select id="session_select"></select>
 
   <div class="label"><b>New / rename session</b> (type a name then Save)</div>
@@ -134,6 +183,26 @@
 
   <div class="divider"></div>
 
+  <!-- Restore performance settings -->
+  <div id="restore_settings">
+    <div style="font-weight:600; margin-bottom:6px;">Restore performance</div>
+    <div class="settings_row">
+      <div>
+        <label for="batch_size">Batch size</label>
+        <input id="batch_size" type="number" min="1" max="25" step="1" />
+      </div>
+      <div>
+        <label for="delay_ms">Delay (ms)</label>
+        <!-- <input id="delay_ms" type="number" min="0" max="2000" step="50" /> -->
+        <input id="delay_ms" type="number" min="0" max="60000" step="250" />
+      </div>
+    </div>
+    <div style="opacity:0.85; margin-top:6px;">
+      Tip: Start with batch size <b>8</b> and delay <b>200ms</b> to avoid Chrome lockups.
+    </div>
+  </div>
+
+  <!-- Sync panel -->
   <div id="sync_panel">
     <div id="sync_hint">Checking sync…</div>
     <div id="sync_meta"></div>
@@ -141,6 +210,20 @@
       <button id="fix_sync">Fix Sync</button>
       <button id="refresh_sync">Refresh</button>
     </div>
+  </div>
+
+  <div id="toast" style="
+    position: sticky;
+    bottom: 10px;
+    margin-top: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: #222;
+    color: #fff;
+    font-size: 12px;
+    display: none;
+    ">
+    Restoring tabs…
   </div>
 
   <div id="footer">
