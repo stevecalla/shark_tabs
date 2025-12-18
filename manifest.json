@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Shark Tabs",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Save and restore tab sessions (sync across devices if Chrome Sync is enabled).",
   "permissions": ["tabs", "storage"],
   "background": { "service_worker": "bg.js" },
